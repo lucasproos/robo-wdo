@@ -1,0 +1,10 @@
+1.5.0
+- Robos: ABS no lugar de AbsValue e cor fucsia via RGB(255,0,255) (nomes do manual)
+- VWAP e faixa do dia idempotentes (iguais no tempo real e no backtest)
+- Stop sem limite curto: limite automatico da plataforma (FolgaStop 0)
+- Trava reforcada por DailyResult(False) no candle ao vivo; aquecimento das medias
+- Zera a posicao no 1o candle de um dia novo se o pregao acabou antes de HoraZerar
+- Configurador: escala do WIN (stop 150, alvo 300, Fibo 30, R$ 0,20/ponto)
+- Analisador: Python 3.9+, CSV UTF-8/UTF-8 BOM/latin-1, medicao sem atravessar o dia
+- Atualizador: repositorio fixo, SHA256 por manifesto.txt, confirmacao antes de copiar
+- Reinstalar mantem a trava salva

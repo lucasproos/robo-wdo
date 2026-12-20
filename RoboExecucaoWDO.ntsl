@@ -1,0 +1,339 @@
+// =====================================================================
+//  Robô de EXECUÇÃO - WDO / WIN  (Profit / BTG DayTrade - NTSL)
+//  Tipo: ESTRATÉGIA (envia ordens de compra/venda e zeragem)
+//  Versão 1.5.0
+//
+//  Mesma análise do RoboAnaliseWDO (médias 3/14/30/50/200, VWAP, Fibo do dia,
+//  saldo de agressão, placar 0-7) + gestão da operação:
+//    - Entra quando o placar atinge MinConfirmacoes
+//    - Stop e alvo fixos em pontos (reenviados a cada candle)
+//    - Sai antes se aparecer sinal contrário (opcional)
+//    - Limite de operações por dia e janela de horário
+//    - Zera tudo no horário HoraZerar e também no 1º candle de um dia
+//      novo, se ainda houver posição (pregão que acabou antes de HoraZerar)
+//    - TRAVA DE RISCO: bloqueia novas entradas no dia ao atingir a perda
+//      máxima em R$, um número de perdas seguidas ou a meta de ganho
+//
+//  ORDEM DE USO (não pule etapas):
+//    1. Editor de Estratégias > Novo > Estratégia > cole > Compilar > Salvar
+//    2. BACKTEST: no gráfico, botão direito > Executar Estratégia, ou
+//       abra o "Módulo de Backtesting" e rode em vários meses de dados
+//    3. SIMULADOR: Automação de Estratégias com a conta de simulação
+//    4. Só depois: conta real, com 1 contrato
+//
+//  MODO DE EXECUÇÃO NA AUTOMAÇÃO (obrigatório com este código):
+//    - "Envio no fechamento do candle"
+//    - marcar "Limitar execução ao fechar o candle ou na atualização da posição"
+//    - NÃO usar "Tick a Tick" nem "Ao satisfazer condição": o placar pode
+//      piscar dentro do candle e o resultado fica diferente do backtest.
+//
+//  PROTEÇÃO PRINCIPAL FICA NA PLATAFORMA (a trava deste código é reforço):
+//    - Aba Risco da automação: Limite de Perda diário, Perdas Consecutivas,
+//      Número de Operações.  Aba Saída: OCO e "Zerar às".
+//    - Negociação > Gestão de Risco da conta.
+//    - Não reinicie a automação no mesmo dia depois de perdas; atualize o
+//      robô só fora do pregão. Ao religar, a contagem feita pelo código
+//      recomeça; só DailyResult (abaixo) e a plataforma enxergam o que
+//      já aconteceu.
+//
+//  Horários no formato HHMM (ex.: 905 = 09:05, 1740 = 17:40).
+//  "Time" é a hora de ABERTURA do candle: em 2 min, HoraZerar(1740) zera
+//  no fechamento do candle das 17:40, ou seja, às 17:42.
+// =====================================================================
+
+input
+  Contratos(1);
+  PeriodoCurto1(3);        // médias curtas: movimentos rápidos
+  PeriodoCurto2(14);
+  Periodo1(30);
+  Periodo2(50);
+  Periodo3(200);
+  TipoMedia(1);              // 1 = exponencial, 0 = aritmética
+  MinConfirmacoes(6);        // de 7
+  GatilhoCruzamento(0);    // 1 = só sinaliza quando a 3 cruza a 14 na direção do placar
+  ToleranciaFibo(1.5);       // pontos (WDO 1.5; WIN 30) - o configurador ajusta
+  StopPontos(5.0);           // distância do stop (pontos; WDO 5; WIN 150)
+  AlvoPontos(10.0);          // distância do alvo (pontos; WDO 10; WIN 300)
+  FolgaStop(0);              // 0 = limite automático da plataforma (30 ticks: 15 pts WDO, 150 pts WIN)
+                             // >0 = limite da ordem stop a essa distância (pontos) além do stop
+  SairNoSinalContrario(1);   // 1 = sai se o placar virar para o outro lado
+  HoraInicio(905);           // não entra antes disso
+  HoraFimEntradas(1700);     // não abre posição nova depois disso
+  HoraZerar(1740);           // zera qualquer posição a partir daqui
+  MaxOperacoesDia(3);
+  // ----- Trava de risco (ajuste aos SEUS limites) -----
+  ValorPonto(10.0);          // R$ por ponto por contrato (WDO = 10.0; WIN = 0.20)
+  PerdaMaximaDia(300);       // R$: atingiu, bloqueia o dia (0 = desliga)
+  MaxPerdasSeguidas(2);      // perdas em sequência que bloqueiam o dia (0 = desliga)
+  MetaGanhoDia(0);           // R$: atingiu, para no lucro (0 = desliga)
+  UsarResultadoReal(1);      // também bloqueia pelo DailyResult(False) (resultado realizado da plataforma):
+                             //   0 = desliga; 1 = só no candle ao vivo (LastBarOnChart); 2 = em todo candle
+
+var
+  mmc1, mmc2, mm1, mm2, mm3 : Float;
+  somaPV, somaV, vwapDia : Float;
+  pvFech, vFech          : Float;    // soma dos candles JÁ FECHADOS do dia (sem [1]!)
+  maxFech, minFech       : Float;    // máx./mín. dos candles JÁ FECHADOS do dia (sem [1]!)
+  temFech                : Boolean;
+  marcaBar, k            : Integer;  // marcaBar = CurrentBar + 1 da última passada
+  continuar              : Boolean;
+  maxDia, minDia, faixa  : Float;
+  f0, f236, f382, f50, f618, f100 : Float;
+  delta                  : Float;
+  ptsCompra, ptsVenda    : Integer;
+  sinalCompra, sinalVenda, podeEntrar : Boolean;
+  opsHoje, posAnterior   : Integer;
+  precoEntrada, precoSaida, ptsOperacao : Float;
+  resultadoDia, resultadoReal : Float;
+  perdasSeguidas         : Integer;
+  saidaMercado, bloqueado, diaNovo : Boolean;
+
+begin
+  // ---------------- Análise (igual ao indicador) ----------------
+  if TipoMedia = 1 then
+  begin
+    mmc1 := MediaExp(PeriodoCurto1, Close);
+    mmc2 := MediaExp(PeriodoCurto2, Close);
+    mm1 := MediaExp(Periodo1, Close);
+    mm2 := MediaExp(Periodo2, Close);
+    mm3 := MediaExp(Periodo3, Close);
+  end
+  else
+  begin
+    mmc1 := Media(PeriodoCurto1, Close);
+    mmc2 := Media(PeriodoCurto2, Close);
+    mm1 := Media(Periodo1, Close);
+    mm2 := Media(Periodo2, Close);
+    mm3 := Media(Periodo3, Close);
+  end;
+
+  // Reinício diário dos contadores da trava (não usar [1] nestas variáveis)
+  diaNovo := False;
+  if CurrentBar = 0 then diaNovo := True
+  else if Date <> Date[1] then diaNovo := True;
+  if diaNovo then
+  begin
+    opsHoje := 0;
+    resultadoDia := 0;
+    perdasSeguidas := 0;
+    bloqueado := False;
+  end;
+
+  // VWAP e faixa do dia idempotentes: soma só candles FECHADOS e calcula o
+  // candle atual sem guardar (o Profit reprocessa o candle várias vezes).
+  if CurrentBar + 1 <> marcaBar then
+  begin
+    continuar := False;
+    if (CurrentBar > 0) and (CurrentBar = marcaBar) then
+      if Date = Date[1] then continuar := True;
+
+    if continuar then
+    begin
+      pvFech := pvFech + ((High[1] + Low[1] + Close[1]) / 3) * Quantity[1];
+      vFech  := vFech + Quantity[1];
+      if (not temFech) or (High[1] > maxFech) then maxFech := High[1];
+      if (not temFech) or (Low[1] < minFech) then minFech := Low[1];
+      temFech := True;
+    end
+    else
+    begin
+      pvFech := 0;  vFech := 0;  temFech := False;
+      k := 1;
+      continuar := True;
+      while continuar do
+      begin
+        if k > CurrentBar then continuar := False
+        else if Date[k] <> Date then continuar := False
+        else
+        begin
+          pvFech := pvFech + ((High[k] + Low[k] + Close[k]) / 3) * Quantity[k];
+          vFech  := vFech + Quantity[k];
+          if (not temFech) or (High[k] > maxFech) then maxFech := High[k];
+          if (not temFech) or (Low[k] < minFech) then minFech := Low[k];
+          temFech := True;
+          k := k + 1;
+        end;
+      end;
+    end;
+    marcaBar := CurrentBar + 1;
+  end;
+
+  somaPV := pvFech + ((High + Low + Close) / 3) * Quantity;
+  somaV  := vFech + Quantity;
+  if somaV > 0 then vwapDia := somaPV / somaV else vwapDia := Close;
+  // Alternativa nativa (compare no gráfico antes de trocar):  vwapDia := VWAP(1);
+
+  maxDia := High;
+  minDia := Low;
+  if temFech then
+  begin
+    if maxFech > maxDia then maxDia := maxFech;
+    if minFech < minDia then minDia := minFech;
+  end;
+  // Alternativa nativa (confira se o 0 é o dia atual):  maxDia := HighD(0);  minDia := LowD(0);
+
+  faixa := maxDia - minDia;
+  f0   := minDia;
+  f236 := minDia + faixa * 0.236;
+  f382 := minDia + faixa * 0.382;
+  f50  := minDia + faixa * 0.5;
+  f618 := minDia + faixa * 0.618;
+  f100 := maxDia;
+
+  // Troque por  delta := AgressionVolBalance;  se sua versão tiver
+  if (High - Low) > 0 then delta := Quantity * ((Close - Open) / (High - Low))
+  else delta := 0;
+
+  ptsCompra := 0;
+  if mmc1 > mmc2 then ptsCompra := ptsCompra + 1;                  // 3 acima da 14 (curto prazo)
+  if (mm1 > mm2) and (mm2 > mm3) then ptsCompra := ptsCompra + 1;
+  if Close > mm1 then ptsCompra := ptsCompra + 1;
+  if Close > mm3 then ptsCompra := ptsCompra + 1;
+  if Close > vwapDia then ptsCompra := ptsCompra + 1;
+  if delta > 0 then ptsCompra := ptsCompra + 1;
+  if (Close > Open) and ((ABS(Low - f236) <= ToleranciaFibo) or (ABS(Low - f382) <= ToleranciaFibo)
+     or (ABS(Low - f50) <= ToleranciaFibo) or (Low <= f0 + ToleranciaFibo))
+    then ptsCompra := ptsCompra + 1;
+
+  ptsVenda := 0;
+  if mmc1 < mmc2 then ptsVenda := ptsVenda + 1;
+  if (mm1 < mm2) and (mm2 < mm3) then ptsVenda := ptsVenda + 1;
+  if Close < mm1 then ptsVenda := ptsVenda + 1;
+  if Close < mm3 then ptsVenda := ptsVenda + 1;
+  if Close < vwapDia then ptsVenda := ptsVenda + 1;
+  if delta < 0 then ptsVenda := ptsVenda + 1;
+  if (Close < Open) and ((ABS(High - f618) <= ToleranciaFibo) or (ABS(High - f50) <= ToleranciaFibo)
+     or (ABS(High - f382) <= ToleranciaFibo) or (High >= f100 - ToleranciaFibo))
+    then ptsVenda := ptsVenda + 1;
+
+  if GatilhoCruzamento = 1 then
+  begin
+    sinalCompra := (ptsCompra >= MinConfirmacoes) and (mmc1 > mmc2) and (mmc1[1] <= mmc2[1]);
+    sinalVenda  := (ptsVenda  >= MinConfirmacoes) and (mmc1 < mmc2) and (mmc1[1] >= mmc2[1]);
+  end
+  else
+  begin
+    sinalCompra := (ptsCompra >= MinConfirmacoes) and (ptsCompra[1] < MinConfirmacoes);
+    sinalVenda  := (ptsVenda  >= MinConfirmacoes) and (ptsVenda[1]  < MinConfirmacoes);
+  end;
+
+  // ---------------- Contagem de operações do dia ----------------
+  if (posAnterior = 0) and (Position <> 0) then
+  begin
+    opsHoje := opsHoje + 1;
+    if Position > 0 then precoEntrada := BuyPrice else precoEntrada := SellPrice;
+    saidaMercado := False;
+  end;
+
+  // ---------------- Trava de risco ----------------
+  // Quando a posição zera, estima o resultado da operação em pontos:
+  // saída a mercado = abertura do candle; senão, stop ou alvo atingido.
+  // Num gap além do stop, usa a abertura (estimativa conservadora).
+  if (posAnterior <> 0) and (Position = 0) then
+  begin
+    if posAnterior > 0 then
+    begin
+      if saidaMercado then precoSaida := Open
+      else if Low <= precoEntrada - StopPontos then
+      begin
+        precoSaida := precoEntrada - StopPontos;
+        if Open < precoSaida then precoSaida := Open;          // gap abaixo do stop
+      end
+      else if High >= precoEntrada + AlvoPontos then precoSaida := precoEntrada + AlvoPontos
+      else precoSaida := Open;
+      ptsOperacao := precoSaida - precoEntrada;
+    end
+    else
+    begin
+      if saidaMercado then precoSaida := Open
+      else if High >= precoEntrada + StopPontos then
+      begin
+        precoSaida := precoEntrada + StopPontos;
+        if Open > precoSaida then precoSaida := Open;          // gap acima do stop
+      end
+      else if Low <= precoEntrada - AlvoPontos then precoSaida := precoEntrada - AlvoPontos
+      else precoSaida := Open;
+      ptsOperacao := precoEntrada - precoSaida;
+    end;
+
+    resultadoDia := resultadoDia + ptsOperacao * ValorPonto * ABS(posAnterior);
+    if ptsOperacao < 0 then perdasSeguidas := perdasSeguidas + 1
+    else perdasSeguidas := 0;
+
+    if (PerdaMaximaDia > 0) and (resultadoDia <= -PerdaMaximaDia) then bloqueado := True;
+    if (MaxPerdasSeguidas > 0) and (perdasSeguidas >= MaxPerdasSeguidas) then bloqueado := True;
+    if (MetaGanhoDia > 0) and (resultadoDia >= MetaGanhoDia) then bloqueado := True;
+  end;
+
+  // Reforço da trava pelo resultado REALIZADO informado pela plataforma.
+  // Objetivo: não "esquecer" as perdas do dia quando a estratégia é religada.
+  // DÚVIDA EM ABERTO (manual NTSL 15.15 não esclarece): DailyResult pode ser o
+  // resultado da estratégia, do ativo ou da conta inteira (incluindo ordens
+  // manuais), e pode valer 0 (ou o resultado de HOJE) no backtest. Por isso o
+  // padrão (1) só usa no candle ao vivo (LastBarOnChart), que é onde as ordens
+  // saem. Use 2 se confirmar que no backtest ele dá o resultado de cada dia.
+  // Confira no SIMULADOR: faça uma operação, religue a automação e veja se o
+  // bloqueio continua. Para desligar: UsarResultadoReal(0).
+  if ((UsarResultadoReal = 1) and LastBarOnChart) or (UsarResultadoReal = 2) then
+  begin
+    resultadoReal := DailyResult(False);
+    if (PerdaMaximaDia > 0) and (resultadoReal <= -PerdaMaximaDia) then bloqueado := True;
+    if (MetaGanhoDia > 0) and (resultadoReal >= MetaGanhoDia) then bloqueado := True;
+  end;
+
+  podeEntrar := (Time >= HoraInicio) and (Time <= HoraFimEntradas)
+                and (opsHoje < MaxOperacoesDia) and (not bloqueado)
+                and (CurrentBar >= Periodo3);           // aquecimento das médias
+
+  // ---------------- Execução ----------------
+  // Zera no horário OU no 1º candle de um dia novo com posição aberta
+  // (pregão que acabou antes de HoraZerar, dados interrompidos).
+  // Redundância recomendada: "Zerar às" na aba Saída da automação.
+  if (Time >= HoraZerar) or (diaNovo and (CurrentBar > 0)) then
+  begin
+    if Position <> 0 then
+    begin
+      ClosePosition;                              // zeragem do fim do dia
+      saidaMercado := True;
+    end;
+  end
+  else if Position = 0 then
+  begin
+    if podeEntrar and sinalCompra then
+      BuyAtMarket(Contratos)
+    else if podeEntrar and sinalVenda then
+      SellShortAtMarket(Contratos);
+  end
+  else if IsBought then
+  begin
+    if (SairNoSinalContrario = 1) and sinalVenda then
+    begin
+      SellToCoverAtMarket;
+      saidaMercado := True;
+    end
+    else
+    begin
+      // Sem limite curto: com FolgaStop = 0 a plataforma põe o limite
+      // automático (30 ticks nos futuros BMF - manual NTSL 11.11).
+      if FolgaStop > 0 then SellToCoverStop(BuyPrice - StopPontos, BuyPrice - StopPontos - FolgaStop)
+      else SellToCoverStop(BuyPrice - StopPontos);
+      SellToCoverLimit(BuyPrice + AlvoPontos);
+    end;
+  end
+  else if IsSold then
+  begin
+    if (SairNoSinalContrario = 1) and sinalCompra then
+    begin
+      BuyToCoverAtMarket;
+      saidaMercado := True;
+    end
+    else
+    begin
+      if FolgaStop > 0 then BuyToCoverStop(SellPrice + StopPontos, SellPrice + StopPontos + FolgaStop)
+      else BuyToCoverStop(SellPrice + StopPontos);
+      BuyToCoverLimit(SellPrice - AlvoPontos);
+    end;
+  end;
+
+  posAnterior := Position;
+end;

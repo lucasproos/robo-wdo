@@ -1,0 +1,229 @@
+// =====================================================================
+//  Robô de Análise Gráfica - WDO / WIN  (Profit / BTG DayTrade - NTSL)
+//  Tipo: INDICADOR (somente análise: não envia ordens)
+//  Versão 1.5.0
+//
+//  O que ele faz em cada candle:
+//    1. Médias de 3, 14, 30, 50 e 200 (exponenciais ou aritméticas)
+//    2. VWAP do dia (recalculada a cada novo dia)
+//    3. Fibonacci da faixa do dia (0% / 23,6% / 38,2% / 50% / 61,8% / 100%)
+//    4. Saldo de agressão do candle (delta)
+//    5. Placar de confirmações de compra e venda (0 a 7)
+//    6. Pinta o candle conforme o viés e dispara alerta quando há sinal
+//
+//  Como instalar:
+//    Profit > Ferramentas > Editor de Estratégias > Novo > Indicador
+//    Cole este código, clique em "Compilar" e salve.
+//    No gráfico: botão direito > Inserir Estudo > escolha "RoboAnaliseWDO".
+//
+//  WIN (mini índice): ajuste ToleranciaFibo para a escala do WIN
+//  (sugestão: 30 pontos). O padrão 1.5 é para o WDO. O "Configurar Trava"
+//  também grava esse valor aqui quando o ativo escolhido é WIN.
+//
+//  Tempo real: o Profit recalcula o candle em formação várias vezes.
+//  A VWAP e a faixa do dia abaixo somam só candles FECHADOS e calculam o
+//  candle atual sem guardar, para dar o mesmo valor em qualquer número de
+//  passadas (igual ao backtest e ao analisador em Python).
+// =====================================================================
+
+input
+  PeriodoCurto1(3);        // médias curtas: movimentos rápidos
+  PeriodoCurto2(14);
+  Periodo1(30);            // médias de tendência
+  Periodo2(50);            // média intermediária
+  Periodo3(200);           // média longa (tendência principal)
+  TipoMedia(1);            // 1 = exponencial, 0 = aritmética
+  MinConfirmacoes(6);      // Quantas confirmações (de 7) para gerar sinal
+  GatilhoCruzamento(0);    // 1 = só sinaliza quando a 3 cruza a 14 na direção do placar
+  ToleranciaFibo(1.5);     // Distância máx. (em pontos) para "tocar" um nível de Fibo (WDO 1.5; WIN 30)
+  MostrarFibo(1);          // 1 = desenha os níveis de Fibonacci, 0 = não
+  PintarCandles(1);        // 1 = pinta candles pelo viés, 0 = não
+
+var
+  mmc1, mmc2, mm1, mm2, mm3 : Float;
+  somaPV, somaV, vwapDia : Float;
+  pvFech, vFech          : Float;    // soma dos candles JÁ FECHADOS do dia (sem [1]!)
+  maxFech, minFech       : Float;    // máx./mín. dos candles JÁ FECHADOS do dia (sem [1]!)
+  temFech                : Boolean;  // já existe candle fechado hoje?
+  marcaBar, k            : Integer;  // marcaBar = CurrentBar + 1 da última passada
+  continuar              : Boolean;
+  maxDia, minDia, faixa  : Float;
+  f0, f236, f382, f50, f618, f100 : Float;
+  delta                  : Float;
+  ptsCompra, ptsVenda    : Integer;
+  perto236, perto382, perto50, perto618 : Boolean;
+  sinalCompra, sinalVenda : Boolean;
+
+begin
+  // ---------- 1. Médias ----------
+  if TipoMedia = 1 then
+  begin
+    mmc1 := MediaExp(PeriodoCurto1, Close);
+    mmc2 := MediaExp(PeriodoCurto2, Close);
+    mm1 := MediaExp(Periodo1, Close);
+    mm2 := MediaExp(Periodo2, Close);
+    mm3 := MediaExp(Periodo3, Close);
+  end
+  else
+  begin
+    mmc1 := Media(PeriodoCurto1, Close);
+    mmc2 := Media(PeriodoCurto2, Close);
+    mm1 := Media(Periodo1, Close);
+    mm2 := Media(Periodo2, Close);
+    mm3 := Media(Periodo3, Close);
+  end;
+
+  // ---------- 2/3. VWAP e faixa do dia (idempotente) ----------
+  // Na 1ª passada de cada candle, incorpora o candle anterior (já fechado).
+  // Se o Profit pular ou voltar candles, refaz a soma do dia do zero.
+  // ATENÇÃO: pvFech, vFech, maxFech, minFech e marcaBar NÃO podem usar [1]
+  // (viram série e zeram a cada candle - manual NTSL, seção 4.1).
+  if CurrentBar + 1 <> marcaBar then
+  begin
+    continuar := False;
+    if (CurrentBar > 0) and (CurrentBar = marcaBar) then
+      if Date = Date[1] then continuar := True;
+
+    if continuar then
+    begin
+      // caminho normal: candle seguinte ao último processado, mesmo dia
+      pvFech := pvFech + ((High[1] + Low[1] + Close[1]) / 3) * Quantity[1];
+      vFech  := vFech + Quantity[1];
+      if (not temFech) or (High[1] > maxFech) then maxFech := High[1];
+      if (not temFech) or (Low[1] < minFech) then minFech := Low[1];
+      temFech := True;
+    end
+    else
+    begin
+      // novo dia, primeiro candle do gráfico ou salto: recalcula do zero
+      pvFech := 0;  vFech := 0;  temFech := False;
+      k := 1;
+      continuar := True;
+      while continuar do
+      begin
+        if k > CurrentBar then continuar := False
+        else if Date[k] <> Date then continuar := False
+        else
+        begin
+          pvFech := pvFech + ((High[k] + Low[k] + Close[k]) / 3) * Quantity[k];
+          vFech  := vFech + Quantity[k];
+          if (not temFech) or (High[k] > maxFech) then maxFech := High[k];
+          if (not temFech) or (Low[k] < minFech) then minFech := Low[k];
+          temFech := True;
+          k := k + 1;
+        end;
+      end;
+    end;
+    marcaBar := CurrentBar + 1;
+  end;
+
+  // candle atual: entra no cálculo, mas não é guardado
+  somaPV := pvFech + ((High + Low + Close) / 3) * Quantity;
+  somaV  := vFech + Quantity;
+  if somaV > 0 then vwapDia := somaPV / somaV
+  else vwapDia := Close;
+  // Alternativa nativa (fórmula não documentada pela Nelogica; compare no
+  // gráfico com a VWAP do Profit antes de trocar):
+  //   vwapDia := VWAP(1);
+
+  maxDia := High;
+  minDia := Low;
+  if temFech then
+  begin
+    if maxFech > maxDia then maxDia := maxFech;
+    if minFech < minDia then minDia := minFech;
+  end;
+  // Alternativa nativa (confira no gráfico se o 0 é o dia atual):
+  //   maxDia := HighD(0);  minDia := LowD(0);
+
+  faixa := maxDia - minDia;
+  f0    := minDia;
+  f236  := minDia + faixa * 0.236;
+  f382  := minDia + faixa * 0.382;
+  f50   := minDia + faixa * 0.5;
+  f618  := minDia + faixa * 0.618;
+  f100  := maxDia;
+
+  // ---------- 4. Saldo de agressão (delta) ----------
+  // Versões do Profit com dados de agressão: troque a linha abaixo por
+  //   delta := AgressionVolBalance;
+  // Aproximação usada por padrão (funciona em qualquer ativo/versão):
+  if (High - Low) > 0 then
+    delta := Quantity * ((Close - Open) / (High - Low))
+  else
+    delta := 0;
+
+  // ---------- 5. Placar de confirmações (0 a 7) ----------
+  perto236 := ABS(Low - f236) <= ToleranciaFibo;
+  perto382 := ABS(Low - f382) <= ToleranciaFibo;
+  perto50  := ABS(Low - f50)  <= ToleranciaFibo;
+  perto618 := ABS(High - f618) <= ToleranciaFibo;
+
+  ptsCompra := 0;
+  if mmc1 > mmc2 then ptsCompra := ptsCompra + 1;                  // 3 acima da 14 (curto prazo)
+  if (mm1 > mm2) and (mm2 > mm3) then ptsCompra := ptsCompra + 1;  // médias alinhadas para cima
+  if Close > mm1 then ptsCompra := ptsCompra + 1;                   // preço acima da média 30
+  if Close > mm3 then ptsCompra := ptsCompra + 1;                   // acima da 200 (tendência)
+  if Close > vwapDia then ptsCompra := ptsCompra + 1;               // acima da VWAP
+  if delta > 0 then ptsCompra := ptsCompra + 1;                     // agressão compradora
+  if (Close > Open) and (perto236 or perto382 or perto50 or (Low <= f0 + ToleranciaFibo))
+    then ptsCompra := ptsCompra + 1;                                // defesa em nível de Fibo
+
+  ptsVenda := 0;
+  if mmc1 < mmc2 then ptsVenda := ptsVenda + 1;
+  if (mm1 < mm2) and (mm2 < mm3) then ptsVenda := ptsVenda + 1;
+  if Close < mm1 then ptsVenda := ptsVenda + 1;
+  if Close < mm3 then ptsVenda := ptsVenda + 1;
+  if Close < vwapDia then ptsVenda := ptsVenda + 1;
+  if delta < 0 then ptsVenda := ptsVenda + 1;
+  if (Close < Open) and (perto618 or (ABS(High - f50) <= ToleranciaFibo)
+     or (ABS(High - f382) <= ToleranciaFibo) or (High >= f100 - ToleranciaFibo))
+    then ptsVenda := ptsVenda + 1;                                  // rejeição em nível de Fibo
+
+  // ---------- 6. Desenho ----------
+  Plot(mmc1);     SetPlotColor(1, clAqua);             SetPlotWidth(1, 1);
+  Plot2(mmc2);    SetPlotColor(2, RGB(180, 120, 255)); SetPlotWidth(2, 1);
+  Plot3(mm1);     SetPlotColor(3, clYellow);           SetPlotWidth(3, 2);
+  Plot4(mm2);     SetPlotColor(4, RGB(255, 140, 0));   SetPlotWidth(4, 2);
+  Plot5(mm3);     SetPlotColor(5, clWhite);            SetPlotWidth(5, 2);
+  Plot6(vwapDia); SetPlotColor(6, clBlue);             SetPlotWidth(6, 2);
+
+  if MostrarFibo = 1 then
+  begin
+    Plot7(f0);     SetPlotColor(7, clGreen);
+    Plot8(f236);   SetPlotColor(8, clSilver);
+    Plot9(f382);   SetPlotColor(9, clSilver);
+    Plot10(f50);   SetPlotColor(10, clSilver);
+    Plot11(f618);  SetPlotColor(11, clSilver);
+    Plot12(f100);  SetPlotColor(12, clRed);
+  end;
+
+  if GatilhoCruzamento = 1 then
+  begin
+    sinalCompra := (ptsCompra >= MinConfirmacoes) and (mmc1 > mmc2) and (mmc1[1] <= mmc2[1]);
+    sinalVenda  := (ptsVenda  >= MinConfirmacoes) and (mmc1 < mmc2) and (mmc1[1] >= mmc2[1]);
+  end
+  else
+  begin
+    sinalCompra := (ptsCompra >= MinConfirmacoes) and (ptsCompra[1] < MinConfirmacoes);
+    sinalVenda  := (ptsVenda  >= MinConfirmacoes) and (ptsVenda[1]  < MinConfirmacoes);
+  end;
+
+  // Sinal só na virada (evita repetir alerta a cada candle)
+  if sinalCompra then
+  begin
+    if PintarCandles = 1 then PaintBar(clLime);
+    Alert(clLime);
+  end
+  else if sinalVenda then
+  begin
+    if PintarCandles = 1 then PaintBar(RGB(255, 0, 255));   // fúcsia
+    Alert(RGB(255, 0, 255));
+  end
+  else if PintarCandles = 1 then
+  begin
+    if ptsCompra >= 5 then PaintBar(clGreen)
+    else if ptsVenda >= 5 then PaintBar(clRed)
+    else PaintBar(clGray);
+  end;
+end;
