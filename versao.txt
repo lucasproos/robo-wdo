@@ -1,4 +1,5 @@
-1.5.0
+1.5.1
+- Analisador: so aceita CSV/TXT da pasta atual, da pasta do script ou da pasta do usuario (seguranca)
 - Robos: ABS no lugar de AbsValue e cor fucsia via RGB(255,0,255) (nomes do manual)
 - VWAP e faixa do dia idempotentes (iguais no tempo real e no backtest)
 - Stop sem limite curto: limite automatico da plataforma (FolgaStop 0)

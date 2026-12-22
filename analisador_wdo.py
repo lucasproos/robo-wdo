@@ -14,6 +14,7 @@ Codificação do CSV: UTF-8 (com ou sem BOM), Windows-1252 ou latin-1 (detectada
 Requer Python 3.9 ou mais novo e pandas.
 """
 import argparse
+import os
 import sys
 import unicodedata
 
@@ -35,6 +36,39 @@ ALIASES = {
     "qty": ["quantidade", "qtd", "quantity", "volume"],
     "delta": ["saldodeagressao", "saldoagressao", "delta", "saldo"],
 }
+
+
+EXTENSOES_CSV = (".csv", ".txt")
+
+
+def _pastas_permitidas() -> list:
+    """Pastas de onde o script aceita ler e onde aceita gravar: a pasta atual,
+    a pasta do próprio script e a pasta do usuário (Downloads, Documentos etc.)."""
+    pastas = {os.getcwd(), os.path.dirname(os.path.abspath(__file__)), os.path.expanduser("~")}
+    return [os.path.realpath(p) for p in pastas if p]
+
+
+def _dentro_de_pasta_permitida(caminho_real: str) -> bool:
+    for pasta in _pastas_permitidas():
+        try:
+            if os.path.commonpath([pasta, caminho_real]) == pasta:
+                return True
+        except ValueError:  # discos diferentes no Windows
+            continue
+    return False
+
+
+def validar_caminho_csv(caminho: str, deve_existir: bool = True) -> str:
+    """Resolve o caminho e recusa o que não for um arquivo .csv/.txt numa pasta permitida."""
+    real = os.path.realpath(os.path.expanduser(caminho))
+    if not real.lower().endswith(EXTENSOES_CSV):
+        sys.exit(f"Arquivo recusado: use um arquivo .csv ou .txt ({caminho}).")
+    if not _dentro_de_pasta_permitida(real):
+        sys.exit(f"Arquivo recusado: ele precisa estar na pasta atual, na pasta do script "
+                 f"ou dentro da sua pasta de usuário ({caminho}).")
+    if deve_existir and not os.path.isfile(real):
+        sys.exit(f"Arquivo não encontrado: {caminho}")
+    return real
 
 
 def detectar_codificacao(caminho: str) -> str:
@@ -170,6 +204,9 @@ def main():
     ap.add_argument("--candles-a-frente", type=int, default=5)
     ap.add_argument("--saida", default="sinais.csv")
     a = ap.parse_args()
+
+    a.csv = validar_caminho_csv(a.csv)
+    a.saida = validar_caminho_csv(a.saida, deve_existir=False)
 
     d = analisar(carregar(a.csv), a.curtas, a.medias, not a.aritmetica, a.min_conf, a.tol_fibo, a.gatilho)
     s = resultado_simples(d, a.candles_a_frente)
